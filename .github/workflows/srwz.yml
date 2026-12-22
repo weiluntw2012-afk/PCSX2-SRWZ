@@ -1,4 +1,4 @@
-name: SRWZ Atlas v02 Windows x64
+name: SRWZ Atlas v03 Windows x64
 on: workflow_dispatch
 permissions:
   contents: read
@@ -36,7 +36,7 @@ jobs:
           +				rect.z <= (1 << TEX0.TW) && rect.w <= (1 << TEX0.TH))
           +			{
           +				const HashCacheKey atlas_key = HashCacheKey::Create(TEX0, TEXA, clut, nullptr, SourceRegion{});
-          +				replacement_tex = GSTextureReplacements::SRWZLookup(atlas_key, rect, &alpha_minmax);
+          +				replacement_tex = GSTextureReplacements::SRWZLookup(atlas_key, rect, TEX0, TEXA, g_gs_renderer->m_mem, &alpha_minmax);
           +			}
           +		}
            		if (replacement_tex)
@@ -50,7 +50,7 @@ jobs:
            
            	bool HasAnyReplacementTextures();
           +	bool SRWZEnabled();
-          +	GSTexture* SRWZLookup(const GSTextureCache::HashCacheKey& key, const GSVector4i& rect, std::pair<u8, u8>* alpha_minmax);
+          +	GSTexture* SRWZLookup(const GSTextureCache::HashCacheKey& key, const GSVector4i& rect, const GIFRegTEX0& TEX0, const GIFRegTEXA& TEXA, GSLocalMemory& mem, std::pair<u8, u8>* alpha_minmax);
            	bool HasReplacementTextureWithOtherPalette(const GSTextureCache::HashCacheKey& hash);
            	GSTexture* LookupReplacementTexture(const GSTextureCache::HashCacheKey& hash, bool mipmap, bool* pending, std::pair<u8, u8>* alpha_minmax);
            	GSTexture* CreateReplacementTexture(const ReplacementTexture& rtex, bool mipmap);
@@ -78,7 +78,7 @@ jobs:
            	SyncWorkerThread();
            
            	// clear out the caches
-          @@ -489,6 +496,114 @@
+          @@ -489,6 +496,130 @@
            u32 GSTextureReplacements::CalcMipmapLevelsForReplacement(u32 width, u32 height)
            {
            	return static_cast<u32>(std::log2(std::max(width, height))) + 1u;
@@ -117,37 +117,52 @@ jobs:
           +			break;
           +		const auto dir = path.substr(0, end);
           +		path.remove_prefix(end + 1);
-          +		if ((dir.size() == 3 && StringUtil::Strncasecmp(dir.data(), "BAC", 3) == 0) ||
+          +		if ((dir.size() == 3 && StringUtil::Strncasecmp(dir.data(), "map", 3) == 0) ||
           +			(dir.size() == 7 && StringUtil::Strncasecmp(dir.data(), "SRWZ_BG", 7) == 0))
           +			return 1;
           +		if (dir == "SRWZ_BG_STRONG")
-          +			return 2;
+          +			return 1;
           +	}
           +	return 0;
           +}
-          +
-          +static u32 SRWZFixEdges(GSTextureReplacements::ReplacementTexture& part, u32 scale, u32 mode)
+          +static void SRWZBlend(GSTextureReplacements::ReplacementTexture& part, u32 scale, const u8* native, u32 pitch)
           +{
-          +	if (!mode || scale < 2 || part.width / scale < 8 || part.height / scale < 8)
-          +		return 0;
-          +	const u32 n = (mode == 2) ? scale : scale / 2;
-          +	// Clamp only the outermost band. Keep dimensions, UVs, and atlas data intact.
-          +	for (u32 y = n; y < part.height - n; ++y)
+          +	for (u32 y = 0; y < part.height; ++y)
           +	{
-          +		u8* row = part.data.data() + static_cast<size_t>(y) * part.pitch;
-          +		for (u32 i = 0; i < n; ++i)
+          +		const u32 dy = std::min(y, part.height - 1 - y);
+          +		u8* row = part.data.data() + y * part.pitch;
+          +		const u8* ref = native + (y / scale) * pitch;
+          +		for (u32 x = 0; x < part.width; ++x)
           +		{
-          +			std::memcpy(row + i * 4, row + n * 4, 4);
-          +			std::memcpy(row + (part.width-1-i)*4, row + (part.width-1-n)*4, 4);
+          +			const u32 d = std::min(dy, std::min(x, part.width - 1 - x));
+          +			if (d >= 2 * scale)
+          +				continue;
+          +			const u32 w = d < scale ? 0 : d - scale + 1;
+          +			const u32 den = scale + 1;
+          +			for (u32 c = 0; c < 4; ++c)
+          +			{
+          +				u8& pixel = row[x * 4 + c];
+          +				pixel = static_cast<u8>((pixel * w + ref[(x / scale) * 4 + c] * (den - w) + den / 2) / den);
+          +			}
           +		}
           +	}
-          +	for (u32 i = 0; i < n; ++i)
-          +	{
-          +		std::memcpy(part.data.data() + i * part.pitch, part.data.data() + n * part.pitch, part.pitch);
-          +		std::memcpy(part.data.data() + (part.height-1-i)*part.pitch,
-          +			part.data.data() + (part.height-1-n)*part.pitch, part.pitch);
-          +	}
-          +	return n;
+          +}
+          +static bool SRWZNativeEdge(GSTextureReplacements::ReplacementTexture& part, u32 scale,
+          +	const GSVector4i& rect, const GIFRegTEX0& TEX0, const GIFRegTEXA& TEXA, GSLocalMemory& mem)
+          +{
+          +	if (scale < 2 || rect.width() < 8 || rect.height() < 8)
+          +		return false;
+          +	// Read the same aligned blocks and CLUT as DumpTexture, without writing any file.
+          +	const GSLocalMemory::psm_t& psm = GSLocalMemory::m_psm[TEX0.PSM];
+          +	const GSVector4i blocks(rect.ralign<Align_Outside>(psm.bs));
+          +	const u32 pitch = static_cast<u32>(blocks.width()) * 4u;
+          +	u8* buffer = static_cast<u8*>(_aligned_malloc(pitch * static_cast<u32>(blocks.height()), 32));
+          +	if (!buffer)
+          +		return false;
+          +	psm.rtx(mem, mem.GetOffset(TEX0.TBP0, TEX0.TBW, TEX0.PSM), blocks, buffer, pitch, TEXA);
+          +	SRWZBlend(part, scale, buffer + (rect.top - blocks.top) * pitch + (rect.left - blocks.left) * 4, pitch);
+          +	_aligned_free(buffer);
+          +	return true;
           +}
           +bool GSTextureReplacements::SRWZEnabled()
           +{
@@ -155,7 +170,7 @@ jobs:
           +}
           +
           +GSTexture* GSTextureReplacements::SRWZLookup(const GSTextureCache::HashCacheKey& key,
-          +	const GSVector4i& rect, std::pair<u8, u8>* alpha_minmax)
+          +	const GSVector4i& rect, const GIFRegTEX0& TEX0, const GIFRegTEXA& TEXA, GSLocalMemory& mem, std::pair<u8, u8>* alpha_minmax)
           +{
           +	const TextureName name = CreateTextureName(key, 0);
           +	const auto file = s_replacement_texture_filenames.find(name);
@@ -181,19 +196,20 @@ jobs:
           +	ReplacementTexture part{};
           +	if (!SRWZCrop(atlas, part, name.Width(), name.Height(), rect))
           +		return nullptr;
-          +	const u32 border = SRWZFixEdges(part, atlas.width / name.Width(), SRWZEdgeMode(file->second));
-          +	if (border && s_bg_logs++ < 12)
-          +		Console.WriteLn("SRWZ-BG: %s %ux%u border=%u", file->second.c_str(), part.width, part.height, border);
+          +	const bool blended = SRWZEdgeMode(file->second) &&
+          +		SRWZNativeEdge(part, atlas.width / name.Width(), rect, TEX0, TEXA, mem);
           +	SetReplacementTextureAlphaMinMax(part);
           +	*alpha_minmax = part.alpha_minmax;
           +	GSTexture* result = CreateReplacementTexture(part, false);
+          +	if (result && blended && s_bg_logs++ < 256)
+          +		Console.WriteLn("SRWZ-BG3: %s [%d,%d .. %d,%d] native blend", file->second.c_str(), rect.x, rect.y, rect.z, rect.w);
           +	if (result && s_srwz_hits++ < 8)
           +		Console.WriteLn("SRWZ-Atlas: %s [%d,%d .. %d,%d]", file->second.c_str(), rect.x, rect.y, rect.z, rect.w);
           +	return result;
            }
            
            bool GSTextureReplacements::HasAnyReplacementTextures()
-          @@ -718,6 +833,9 @@
+          @@ -718,6 +849,9 @@
            
            void GSTextureReplacements::ClearReplacementTextures()
            {
@@ -224,7 +240,7 @@ jobs:
           copy srwz.patch bin\srwz.patch
       - uses: actions/upload-artifact@v7
         with:
-          name: SRWZ-Atlas-v02-Windows-x64
+          name: SRWZ-Atlas-v03-Windows-x64
           retention-days: 7
           path: |
             bin/
