@@ -155,8 +155,8 @@ jobs:
            	s_replacement_textures_without_clut_hash.clear();
            
           PATCH
-          git apply --recount --check srwz.patch
-          git apply --recount srwz.patch
+          git apply --ignore-space-change --check srwz.patch
+          git apply --ignore-space-change srwz.patch
           git diff --stat
       - uses: microsoft/setup-msbuild@v3
       - name: Build upstream dependencies
