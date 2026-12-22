@@ -1,0 +1,187 @@
+name: SRWZ Atlas Windows x64
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: PCSX2/pcsx2
+          ref: fd9d310ccbb6b8b62c976da8886a3c8fd3a10ff3
+          persist-credentials: false
+      - name: Apply SRWZ patch to PCSX2 v2.8.2
+        shell: bash
+        run: |
+          set -eu
+          git config core.autocrlf false
+          git checkout-index -a -f
+          cat > srwz.patch <<'PATCH'
+          --- a/pcsx2/GS/Renderers/HW/GSTextureCache.cpp
+          +++ b/pcsx2/GS/Renderers/HW/GSTextureCache.cpp
+          @@ -7066,6 +7066,19 @@
+           		std::pair<u8, u8> alpha_minmax;
+           		GSTexture* replacement_tex = GSTextureReplacements::LookupReplacementTexture(key, lod != nullptr,
+           			&replacement_texture_pending, &alpha_minmax);
+          +		// SRW Z: prefer an exact modern replacement, including one pending on the worker.
+          +		if (!replacement_tex && !replacement_texture_pending && region.HasEither() && clut &&
+          +			(TEX0.PSM == PSMT8 || TEX0.PSM == PSMT4) && TEX0.TW <= 10 && TEX0.TH <= 10 &&
+          +			(!lod || (lod->x == 0 && lod->y == 0)) && GSTextureReplacements::SRWZEnabled())
+          +		{
+          +			const GSVector4i rect = region.GetRect(1 << TEX0.TW, 1 << TEX0.TH);
+          +			if (rect.x >= 0 && rect.y >= 0 && rect.z > rect.x && rect.w > rect.y &&
+          +				rect.z <= (1 << TEX0.TW) && rect.w <= (1 << TEX0.TH))
+          +			{
+          +				const HashCacheKey atlas_key = HashCacheKey::Create(TEX0, TEXA, clut, nullptr, SourceRegion{});
+          +				replacement_tex = GSTextureReplacements::SRWZLookup(atlas_key, rect, &alpha_minmax);
+          +			}
+          +		}
+           		if (replacement_tex)
+           		{
+           			// found a replacement texture! insert it into the hash cache, and clear paltex (since it's not indexed)
+          --- a/pcsx2/GS/Renderers/HW/GSTextureReplacements.h
+          +++ b/pcsx2/GS/Renderers/HW/GSTextureReplacements.h
+          @@ -38,6 +38,8 @@
+           	u32 CalcMipmapLevelsForReplacement(u32 width, u32 height);
+           
+           	bool HasAnyReplacementTextures();
+          +	bool SRWZEnabled();
+          +	GSTexture* SRWZLookup(const GSTextureCache::HashCacheKey& key, const GSVector4i& rect, std::pair<u8, u8>* alpha_minmax);
+           	bool HasReplacementTextureWithOtherPalette(const GSTextureCache::HashCacheKey& hash);
+           	GSTexture* LookupReplacementTexture(const GSTextureCache::HashCacheKey& hash, bool mipmap, bool* pending, std::pair<u8, u8>* alpha_minmax);
+           	GSTexture* CreateReplacementTexture(const ReplacementTexture& rtex, bool mipmap);
+          --- a/pcsx2/GS/Renderers/HW/GSTextureReplacements.cpp
+          +++ b/pcsx2/GS/Renderers/HW/GSTextureReplacements.cpp
+          @@ -121,6 +121,9 @@
+           	static void CancelPendingLoadsAndDumps();
+           
+           	static std::string s_current_serial;
+          +	static std::unordered_map<TextureName, ReplacementTexture> s_srwz;
+          +	static size_t s_srwz_bytes = 0;
+          +	static u32 s_srwz_hits = 0;
+           
+           	/// Textures that have been dumped, to save stat() calls.
+           	static std::unordered_set<TextureName> s_dumped_textures;
+          @@ -375,6 +378,9 @@
+           
+           void GSTextureReplacements::ReloadReplacementMap()
+           {
+          +	s_srwz.clear();
+          +	s_srwz_bytes = 0;
+          +	s_srwz_hits = 0;
+           	SyncWorkerThread();
+           
+           	// clear out the caches
+          @@ -489,6 +495,69 @@
+           u32 GSTextureReplacements::CalcMipmapLevelsForReplacement(u32 width, u32 height)
+           {
+           	return static_cast<u32>(std::log2(std::max(width, height))) + 1u;
+          +}
+          +
+          +static bool SRWZCrop(const GSTextureReplacements::ReplacementTexture& atlas,
+          +	GSTextureReplacements::ReplacementTexture& part, u32 w, u32 h, const GSVector4i& rect)
+          +{
+          +	if (!w || !h || rect.x < 0 || rect.y < 0 || rect.z <= rect.x || rect.w <= rect.y ||
+          +		static_cast<u32>(rect.z) > w || static_cast<u32>(rect.w) > h ||
+          +		atlas.width % w || atlas.height % h || atlas.width > 16384 || atlas.height > 16384 ||
+          +		atlas.pitch < atlas.width * 4u || static_cast<size_t>(atlas.pitch) * atlas.height > atlas.data.size())
+          +		return false;
+          +	const u32 scale = atlas.width / w;
+          +	if (!scale || scale != atlas.height / h)
+          +		return false;
+          +	part.format = atlas.format;
+          +	part.width = static_cast<u32>(rect.z - rect.x) * scale;
+          +	part.height = static_cast<u32>(rect.w - rect.y) * scale;
+          +	part.pitch = part.width * 4u;
+          +	part.data.resize(static_cast<size_t>(part.pitch) * part.height);
+          +	const size_t start = static_cast<size_t>(rect.y) * scale * atlas.pitch + static_cast<size_t>(rect.x) * scale * 4u;
+          +	for (u32 y = 0; y < part.height; y++)
+          +		std::memcpy(part.data.data() + static_cast<size_t>(y) * part.pitch,
+          +			atlas.data.data() + start + static_cast<size_t>(y) * atlas.pitch, part.pitch);
+          +	return true;
+          +}
+          +
+          +bool GSTextureReplacements::SRWZEnabled()
+          +{
+          +	return s_current_serial == "SLPS-25887";
+          +}
+          +
+          +GSTexture* GSTextureReplacements::SRWZLookup(const GSTextureCache::HashCacheKey& key,
+          +	const GSVector4i& rect, std::pair<u8, u8>* alpha_minmax)
+          +{
+          +	const TextureName name = CreateTextureName(key, 0);
+          +	const auto file = s_replacement_texture_filenames.find(name);
+          +	if (file == s_replacement_texture_filenames.end())
+          +		return nullptr;
+          +
+          +	// GS thread only. Bound decoded atlas retention separately from the normal cache.
+          +	auto found = s_srwz.find(name);
+          +	if (found == s_srwz.end())
+          +	{
+          +		auto image = LoadReplacementTexture(name, file->second, true);
+          +		if (!image || image->format != GSTexture::Format::Color || image->data.size() > 64u * 1024u * 1024u)
+          +			return nullptr;
+          +		if (s_srwz.size() >= 8 || s_srwz_bytes + image->data.size() > 96u * 1024u * 1024u)
+          +		{
+          +			s_srwz.clear();
+          +			s_srwz_bytes = 0;
+          +		}
+          +		s_srwz_bytes += image->data.size();
+          +		found = s_srwz.emplace(name, std::move(*image)).first;
+          +	}
+          +	const ReplacementTexture& atlas = found->second;
+          +	ReplacementTexture part{};
+          +	if (!SRWZCrop(atlas, part, name.Width(), name.Height(), rect))
+          +		return nullptr;
+          +	SetReplacementTextureAlphaMinMax(part);
+          +	*alpha_minmax = part.alpha_minmax;
+          +	GSTexture* result = CreateReplacementTexture(part, false);
+          +	if (result && s_srwz_hits++ < 8)
+          +		Console.WriteLn("SRWZ-Atlas: %s [%d,%d .. %d,%d]", file->second.c_str(), rect.x, rect.y, rect.z, rect.w);
+          +	return result;
+           }
+           
+           bool GSTextureReplacements::HasAnyReplacementTextures()
+          @@ -718,6 +787,9 @@
+           
+           void GSTextureReplacements::ClearReplacementTextures()
+           {
+          +	s_srwz.clear();
+          +	s_srwz_bytes = 0;
+          +	s_srwz_hits = 0;
+           	s_replacement_texture_filenames.clear();
+           	s_replacement_textures_without_clut_hash.clear();
+           
+          PATCH
+          git apply --recount --check srwz.patch
+          git apply --recount srwz.patch
+          git diff --stat
+      - uses: microsoft/setup-msbuild@v3
+      - name: Build upstream dependencies
+        shell: cmd
+        env:
+          DEBUG: "0"
+          BUILD_FFMPEG: "1"
+        run: call .github\workflows\scripts\windows\build-dependencies.bat
+      - name: Build PCSX2
+        shell: cmd
+        run: |
+          msbuild PCSX2_qt.sln /m /v:m /p:Configuration=Release /p:Platform=x64 || exit /b 1
+          if not exist bin\pcsx2*.exe exit /b 1
+          type nul > bin\portable.ini
+          copy COPYING.GPLv3 bin\COPYING.GPLv3
+          copy srwz.patch bin\srwz.patch
+      - uses: actions/upload-artifact@v7
+        with:
+          name: SRWZ-Atlas-v01-Windows-x64
+          retention-days: 7
+          path: |
+            bin/
+            !bin/**/*.pdb
+            !bin/**/*.lib
+            !bin/**/*.exp
+            !bin/**/*.ilk
+            !bin/**/*.iobj
+            !bin/**/*.ipdb
